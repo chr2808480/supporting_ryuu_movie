@@ -373,6 +373,11 @@ code {
   .milestones li { grid-template-columns: 1fr; gap: 0; }
 }
 
+/* -------- はじめての方へ：配信の索引（活動の歩みと同じ並びで、題名が長いので行の間を広げる） */
+.archive-list { gap: .7rem; }
+.archive-list li { font-size: .9rem; }
+.archive-list .note-inline { margin-top: 0; }
+
 /* --------------------------------------------------------- notices */
 .notice {
   margin-top: 2rem; padding: 1.3rem 1.4rem;
