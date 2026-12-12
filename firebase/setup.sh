@@ -114,6 +114,33 @@ EOF
   echo "  → 受け取りました。次に進みます"
 fi
 
+# ---- YouTube の APIキー（土曜の「先週の動画・配信まとめ」の下書きを作るのに使う。README「土曜の動画・配信まとめ」）
+yt_key_exists() {
+  "${FB[@]}" functions:secrets:access YOUTUBE_API_KEY --project "$project" >/dev/null 2>&1 && return 0
+  command -v gcloud >/dev/null 2>&1 && gcloud secrets describe YOUTUBE_API_KEY --project "$project" >/dev/null 2>&1 && return 0
+  return 1
+}
+if yt_key_exists; then
+  say "YouTube の APIキー（YOUTUBE_API_KEY）はもう登録されているので、そのまま使います。"
+else
+  say "YouTube の APIキーを Firebase に登録します。"
+  echo "  README の「土曜の動画・配信まとめ」の手順で作った APIキー（AIza で始まる文字列）を貼り付けて、Enter を押してください。"
+  echo "  貼り付けても画面には何も出ませんが、入っています。"
+  read -r -s -p "  APIキー：" ytkey; echo
+  ytkey=$(printf '%s' "$ytkey" | tr -d '[:space:]')
+  [[ "$ytkey" == AIza* ]] || fail "APIキーの形が違うようです（AIza で始まる文字列です）。もう一度 bash setup.sh を実行して、貼り付け直してください。"
+  tmp=$(mktemp)
+  chmod 600 "$tmp"
+  printf '%s' "$ytkey" > "$tmp"
+  unset ytkey
+  if ! "${FB[@]}" functions:secrets:set YOUTUBE_API_KEY --data-file "$tmp" --project "$project"; then
+    rm -f "$tmp"
+    fail "APIキーを登録できませんでした。もう一度 bash setup.sh を実行してください。"
+  fi
+  rm -f "$tmp"
+  echo "  → 登録しました"
+fi
+
 # ---- 送る（デプロイ）
 say "Firebase に送っています。初回は5〜10分ほどかかります…"
 if ! "${FB[@]}" deploy --only firestore,functions --project "$project" --force; then
