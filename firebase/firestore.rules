@@ -82,6 +82,12 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // 土曜の「先週の動画・配信まとめ」の下書き：運営者だけが読む。作るのも投稿するのも関数（weeklyDraft など）
+    match /drafts/{id} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
     // 通報：運営者だけ（通報した人が誰かは投稿者に知らせない）
     match /reports/{id} {
       allow read: if isAdmin();

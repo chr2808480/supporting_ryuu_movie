@@ -103,12 +103,16 @@
     var F = conn.F, db = conn.db, Q = F.query, W = F.where, O = F.orderBy, L = F.limit;
     var r = await Promise.all([
       F.getDoc(F.doc(db, "config/site")),
+      // ルールを送る前（デプロイ前）は読めないので、読めなくても他の一覧は出す
+      F.getDoc(F.doc(db, "drafts/weekly")).catch(function () { return null; }),
       F.getDocs(Q(F.collection(db, "posts"), W("state", "==", "held"), O("createdAt", "desc"), L(50))),
       F.getDocs(Q(F.collectionGroup(db, "replies"), W("state", "==", "held"), O("createdAt", "desc"), L(50))),
       F.getDocs(Q(F.collection(db, "reports"), W("status", "==", "open"), O("createdAt", "desc"), L(50))),
       F.getDocs(Q(F.collection(db, "posts"), W("state", "==", "hidden"), O("createdAt", "desc"), L(50))),
       F.getDocs(Q(F.collectionGroup(db, "replies"), W("state", "==", "hidden"), O("createdAt", "desc"), L(50)))
     ]);
+
+    renderWeekly(r[1] && r[1].exists() ? r[1].data() : null);
 
     var site = r[0].exists() ? r[0].data() : {};
     var siteForm = $("#kn-site");
@@ -119,17 +123,17 @@
       var x = d.data();
       return { postId: isReply ? x.postId : d.id, replyId: isReply ? d.id : null, uid: x.authorUid, handle: x.authorHandle, body: x.body, at: ms(x.createdAt), isReply: isReply };
     }
-    renderList($("#kn-held"), r[1].docs.map(function (d) { return asItem(d, false); }).concat(r[2].docs.map(function (d) { return asItem(d, true); })), "確認待ちはありません。", function (it) {
+    renderList($("#kn-held"), r[2].docs.map(function (d) { return asItem(d, false); }).concat(r[3].docs.map(function (d) { return asItem(d, true); })), "確認待ちはありません。", function (it) {
       return [
         el("button", { type: "button", className: "btn btn-primary hb-btn", "data-do": "approve", text: "公開する" }),
         el("button", { type: "button", className: "hb-chip is-danger", "data-do": "pick", text: "非表示・処置へ" })
       ];
     });
-    renderList($("#kn-hidden"), r[4].docs.map(function (d) { return asItem(d, false); }).concat(r[5].docs.map(function (d) { return asItem(d, true); })), "非表示にした投稿はありません。", function () {
+    renderList($("#kn-hidden"), r[5].docs.map(function (d) { return asItem(d, false); }).concat(r[6].docs.map(function (d) { return asItem(d, true); })), "非表示にした投稿はありません。", function () {
       return [el("button", { type: "button", className: "hb-chip", "data-do": "restore", text: "公開に戻す（異議が通った）" })];
     });
 
-    var reports = r[3].docs.map(function (d) {
+    var reports = r[4].docs.map(function (d) {
       var x = d.data();
       return { reportId: d.id, postId: x.postId, replyId: x.replyId, uid: x.targetUid, body: x.excerpt, at: ms(x.createdAt), reason: x.reason, note: x.note, isReply: !!x.replyId };
     });
@@ -177,6 +181,51 @@
     e.preventDefault();
     var f = e.target;
     run(conn.call("adminSetSite", { absent: f.elements.absent.checked, news: f.elements.news.value.split("\n") }), "保存しました");
+  });
+
+  /* ------------------------------------------------ 先週の動画・配信まとめ（土曜の下書き） */
+  var weeklyForm = $("#kn-weekly");
+  var weeklyShown = null;   // 表示中の下書きの作成日時。書きかけを、読み込み直しで消さないため
+  function renderWeekly(d) {
+    var meta = $("#kn-weekly-meta"), area = $("#kn-weekly-body"), postBtn = $("#kn-weekly-post");
+    if (!d) {
+      meta.textContent = "まだ下書きがありません。土曜 6:00 に自動で作られます。今すぐ作るときは「YouTube から作り直す」を押してください。";
+      postBtn.disabled = true;
+      return;
+    }
+    var range = d.from && d.to ? jst(ms(d.from)).replace(/ .*/, "") + "〜" + jst(ms(d.to) - 1).replace(/ .*/, "") + "の分" : "";
+    var parts = [range, "作成：" + jst(ms(d.createdAt))];
+    if (typeof d.count === "number") parts.push(d.count + "本");
+    if (d.postedAt) parts.push("投稿済み（" + jst(ms(d.postedAt)) + "）");
+    meta.textContent = parts.join("・") + (d.error ? "。YouTube から読めませんでした：" + d.error : "");
+    if (weeklyShown !== ms(d.createdAt)) { area.value = d.body || ""; weeklyShown = ms(d.createdAt); }
+    postBtn.disabled = !!d.postId || !d.body;
+    postBtn.textContent = d.postId ? "投稿済み" : "この内容で投稿する";
+  }
+  $("#kn-weekly-remake").addEventListener("click", function () {
+    var area = $("#kn-weekly-body");
+    if (area.value.trim() && !window.confirm("書き足した内容は消えて、YouTube から作り直した文になります。よろしいですか？")) return;
+    weeklyShown = null;
+    conn.call("adminWeeklyDraft").then(function (res) { toast("作り直しました（" + res.count + "本）"); })
+      .catch(function (err) { toast(err.message); })
+      .then(loadAll);
+  });
+  weeklyForm.addEventListener("submit", function (e) {
+    e.preventDefault();
+    var body = $("#kn-weekly-body").value.trim();
+    if (!body) { toast("内容が空です"); return; }
+    var btn = $("#kn-weekly-post");
+    btn.disabled = true;
+    function send(piiConfirmed) {
+      return conn.call("adminPostWeekly", { body: body, piiConfirmed: piiConfirmed }).then(loadAll).then(function () {
+        toast("基地に投稿しました");
+      }).catch(function (err) {
+        if (err.reason === "pii" && !piiConfirmed && window.confirm(err.message + "\nこのまま投稿しますか？")) return send(true);
+        toast(err.message);
+        btn.disabled = false;
+      });
+    }
+    send(false);
   });
 
   /* ------------------------------------------------ 利用者への処置 */

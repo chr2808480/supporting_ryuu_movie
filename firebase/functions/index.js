@@ -13,6 +13,7 @@ const { defineSecret, defineString } = require("firebase-functions/params");
 const { initializeApp } = require("firebase-admin/app");
 const { getFirestore, FieldValue, Timestamp } = require("firebase-admin/firestore");
 const { getAuth } = require("firebase-admin/auth");
+const weekly = require("./weekly");
 
 initializeApp();
 const db = getFirestore();
@@ -24,6 +25,9 @@ setGlobalOptions({ region: "asia-northeast1", maxInstances: 3 });
 const HIROBA_SECRET = defineSecret("HIROBA_SECRET");
 // 運営者のメールアドレス（カンマ区切り）。kanri.html の「運営者として有効にする」で使う
 const ADMIN_EMAILS = defineString("ADMIN_EMAILS", { description: "運営者のメールアドレス（カンマ区切り）" });
+// 土曜の「先週の動画・配信まとめ」の下書きを作るための YouTube Data API のキー（Secret Manager に保存）
+const YOUTUBE_API_KEY = defineSecret("YOUTUBE_API_KEY");
+const YT_HANDLE = "@RyuU-movie";   // まとめるチャンネル（README の公式アカウント）
 
 const MIN = 60 * 1000, HOUR = 60 * MIN, DAY = 24 * HOUR;
 const JST_OFFSET = 9 * HOUR;
@@ -233,13 +237,9 @@ exports.registerProfile = onCall({ secrets: [HIROBA_SECRET] }, async (request) =
 
 /* ------------------------------------------------------------ 投稿・返信 */
 
-exports.createPost = onCall({ secrets: [HIROBA_SECRET] }, async (request) => {
-  const t = now(request);
-  const { uid, user, ref } = await member(request);
-  assertNotSuspended(user, t);
-  await assertOpen(t);
-
-  const d = request.data || {};
+// 投稿を書き込む（createPost と、運営者ページから下書きを投稿する adminPostWeekly で共通）
+async function writePost(request, me, d, t) {
+  const { uid, user, ref } = me;
   const tag = str(d.tag);
   if (!TAGS.includes(tag)) throw fail("invalid-argument", "話題タグを一つ選んでください。", "tag");
   const body = textField(d.body, RULES.postMax, "投稿の内容");
@@ -259,6 +259,14 @@ exports.createPost = onCall({ secrets: [HIROBA_SECRET] }, async (request) => {
     tx.set(db.collection("ipLogs").doc(), ipLog(request, uid, "post", postRef.path, t));
   });
   return { id: postRef.id, state };
+}
+
+exports.createPost = onCall({ secrets: [HIROBA_SECRET] }, async (request) => {
+  const t = now(request);
+  const me = await member(request);
+  assertNotSuspended(me.user, t);
+  await assertOpen(t);
+  return writePost(request, me, request.data || {}, t);
 });
 
 exports.createReply = onCall({ secrets: [HIROBA_SECRET] }, async (request) => {
@@ -603,6 +611,63 @@ exports.adminSetSite = onCall(async (request) => {
   const news = Array.isArray(d.news) ? d.news.map((s) => str(s).trim().slice(0, 200)).filter(Boolean).slice(0, RULES.newsMax) : [];
   await db.doc("config/site").set({ absent: d.absent === true, news }, { merge: true });
   return { ok: true };
+});
+
+/* ------------------------------------------------------------ 土曜の動画・配信まとめ（下書き） */
+
+// 前の週（土〜金・日本時間）の動画・配信を YouTube から集め、運営者だけが読める drafts/weekly に下書きとして置く。
+// 投稿はしない。運営者ページ（kanri.html）で読み直し・書き足しをして、運営者が投稿ボタンを押す
+const WEEKLY_DRAFT = "drafts/weekly";
+async function makeWeeklyDraft(t) {
+  const range = weekly.weekRange(t);
+  const ref = db.doc(WEEKLY_DRAFT);
+  // 同じ週の分をもう投稿していたら、その印は残す（作り直しても、同じ週を2回投稿しないように）
+  const prev = (await ref.get()).data() || {};
+  const sameWeek = prev.from && prev.from.toMillis() === range.from;
+  const posted = sameWeek ? { postedAt: prev.postedAt || null, postId: prev.postId || null } : { postedAt: null, postId: null };
+  const base = Object.assign({ from: ts(range.from), to: ts(range.to), createdAt: ts(t) }, posted);
+  try {
+    const items = await weekly.fetchWeek({ apiKey: YOUTUBE_API_KEY.value(), handle: YT_HANDLE, range });
+    const body = weekly.buildBody(items, range);
+    await ref.set(Object.assign(base, { body, count: items.length, error: null }));
+    return { body, count: items.length };
+  } catch (e) {
+    // 失敗しても、運営者ページに理由が出るようにしておく（前の下書きの本文は残す）
+    console.error("下書きを作れませんでした", e);
+    await ref.set(Object.assign(base, { error: String(e && e.message || e).slice(0, 300) }), { merge: true });
+    throw e;
+  }
+}
+
+// 毎週土曜 6:00（日本時間）。投稿の受付が始まる時刻に合わせる
+exports.weeklyDraft = onSchedule({ schedule: "every saturday 06:00", timeZone: "Asia/Tokyo", secrets: [YOUTUBE_API_KEY] }, async (event) => {
+  const r = await makeWeeklyDraft(Date.parse(event.scheduleTime) || Date.now());
+  console.log("先週の動画・配信まとめの下書きを作りました：" + r.count + "本");
+});
+
+// 運営者ページの「YouTube から作り直す」
+exports.adminWeeklyDraft = onCall({ secrets: [YOUTUBE_API_KEY] }, async (request) => {
+  requireAdmin(request);
+  try {
+    return await makeWeeklyDraft(now(request));
+  } catch (e) {
+    throw fail("failed-precondition", "YouTube から読めませんでした："  + String(e && e.message || e).slice(0, 200), "youtube");
+  }
+});
+
+// 運営者ページの「この内容で投稿する」。運営者のアカウントで「おすすめ動画」として投稿し、下書きに投稿済みの印を付ける
+exports.adminPostWeekly = onCall({ secrets: [HIROBA_SECRET] }, async (request) => {
+  requireAdmin(request);
+  const t = now(request);
+  const me = await member(request);
+  await assertOpen(t);
+  const ref = db.doc(WEEKLY_DRAFT);
+  const draft = (await ref.get()).data() || {};
+  if (draft.postId) throw fail("already-exists", "この週のまとめは投稿済みです。直すときは基地で投稿を編集してください。", "posted");
+  const d = request.data || {};
+  const res = await writePost(request, me, { tag: "おすすめ動画", body: d.body, piiConfirmed: d.piiConfirmed }, t);
+  await ref.set({ postedAt: ts(t), postId: res.id }, { merge: true });
+  return res;
 });
 
 /* ------------------------------------------------------------ 来訪者カウンター */
