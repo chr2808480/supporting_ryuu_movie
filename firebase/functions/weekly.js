@@ -78,20 +78,12 @@ async function yt(fetchFn, path, params, apiKey) {
   return json;
 }
 
-// 期間内に公開された動画と、期間内に始まった配信を集める
-// handle は「@RyuU-movie」のようなチャンネルのハンドル
-async function fetchWeek({ apiKey, handle, range, fetchFn }) {
-  const f = fetchFn || fetch;
-  // チャンネルの「アップロード」の再生リスト（公開した動画・配信がすべて入る）
-  const ch = await yt(f, "channels", { part: "contentDetails", forHandle: handle }, apiKey);
-  const uploads = ch.items && ch.items[0] && ch.items[0].contentDetails.relatedPlaylists.uploads;
-  if (!uploads) throw new Error("YouTube のチャンネルが見つかりません：" + handle);
-  // 配信は予定を立てた日に公開日が付くことがあるので、少し前から拾って、始まった時刻で絞り込む
-  const since = range.from - 14 * DAY;
+// 再生リストから、since より後に公開されたものの動画IDを集める（新しい順に並んでいる）
+async function recentIds(f, playlistId, since, apiKey) {
   const ids = [];
   let pageToken;
   for (let page = 0; page < 6; page++) {
-    const p = { part: "contentDetails", playlistId: uploads, maxResults: "50" };
+    const p = { part: "contentDetails", playlistId, maxResults: "50" };
     if (pageToken) p.pageToken = pageToken;
     const json = await yt(f, "playlistItems", p, apiKey);
     let older = false;
@@ -103,10 +95,33 @@ async function fetchWeek({ apiKey, handle, range, fetchFn }) {
     pageToken = json.nextPageToken;
     if (older || !pageToken) break;
   }
+  return ids;
+}
+
+// 期間内に公開された動画と、期間内に始まった配信を集める
+// handle は「@RyuU-movie」のようなチャンネルのハンドル
+async function fetchWeek({ apiKey, handle, range, fetchFn }) {
+  const f = fetchFn || fetch;
+  // チャンネルの「アップロード」の再生リスト（公開した動画・配信がすべて入る）
+  const ch = await yt(f, "channels", { part: "contentDetails", forHandle: handle }, apiKey);
+  const uploads = ch.items && ch.items[0] && ch.items[0].contentDetails.relatedPlaylists.uploads;
+  if (!uploads) throw new Error("YouTube のチャンネルが見つかりません：" + handle);
+  // 配信は予定を立てた日に公開日が付くことがあるので、少し前から拾って、始まった時刻で絞り込む
+  const since = range.from - 14 * DAY;
+  const ids = await recentIds(f, uploads, since, apiKey);
+  // ショート動画はまとめに入れない。チャンネルのショート動画の再生リスト（UU… の代わりに UUSH…）に
+  // 入っているものを外す。YouTube が公式に説明している仕組みではないので、読めないときは外さずに進める
+  let shorts = new Set();
+  try {
+    shorts = new Set(await recentIds(f, "UUSH" + uploads.slice(2), since, apiKey));
+  } catch (e) {
+    console.warn("ショート動画の一覧を読めませんでした（ショートも含めて下書きを作ります）", e && e.message);
+  }
+  const targets = ids.filter((id) => !shorts.has(id));
 
   const items = [];
-  for (let i = 0; i < ids.length; i += 50) {
-    const json = await yt(f, "videos", { part: "snippet,liveStreamingDetails,status", id: ids.slice(i, i + 50).join(","), maxResults: "50" }, apiKey);
+  for (let i = 0; i < targets.length; i += 50) {
+    const json = await yt(f, "videos", { part: "snippet,liveStreamingDetails,status", id: targets.slice(i, i + 50).join(","), maxResults: "50" }, apiKey);
     for (const v of json.items || []) {
       if (v.status && v.status.privacyStatus !== "public") continue;   // 限定公開・非公開は載せない
       const sn = v.snippet || {};
